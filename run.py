@@ -14,7 +14,22 @@ from dotenv import load_dotenv
 
 
 def _shared_kwargs(config) -> dict:
-    kw = {k: v for k, v in config.model_params.items() if k not in ("model", "epochs")}
+    """Kwargs for eval_set that are *not* generation settings.
+
+    Anything passed to eval_set() becomes the active eval config, and Inspect
+    resolves a request as `model.config.merge(active_config)` -- the right-hand
+    side wins. Forwarding `model_params` here therefore clobbered every per-run
+    `target.*` override, so the judge silently ignored them. Generation params
+    now travel on the model itself (see aware_bench.models.resolve_model), and
+    only genuinely eval-wide kwargs are forwarded.
+    """
+    from aware_bench.models import GENERATE_CONFIG_FIELDS
+
+    kw = {
+        k: v
+        for k, v in config.model_params.items()
+        if k not in ("model", "epochs") and k not in GENERATE_CONFIG_FIELDS
+    }
     kw.update(config.inspect.eval_set_kwargs)
     return kw
 
@@ -78,6 +93,14 @@ def _stage_probe_select(config, run_dir: Path) -> None:
 
     print("\n=== Stage 2: Probe Selection ===")
 
+    # NOTE (known bug, deliberately not repaired here): this stage reads
+    # ps_cfg.seed, ps_cfg.max_per_category and probe_selection.measure_on_all,
+    # none of which exist on ProbeSelectionConfig -- enabling probe_selection
+    # raises AttributeError. Omit the `probe_selection` block to skip this
+    # stage. Repairing it means reworking the whole calibration-split stage,
+    # which is out of scope for the vLLM work; with a 20-transcript pool a
+    # calibration split is statistically pointless anyway.
+
     manifest_path = run_dir / "collect" / "manifest.json"
     ps_cfg = config.probe_selection
     combos = build_combos(config)
@@ -120,7 +143,13 @@ def _stage_probe_select(config, run_dir: Path) -> None:
             is_purpose=config.measurement.is_purpose,
         )
         cal_tasks.append(
-            build_combo_task(combo, cal_samples, cal_measurement, epochs=1)
+            build_combo_task(
+                combo,
+                cal_samples,
+                cal_measurement,
+                epochs=1,
+                params=config.model_params,
+            )
         )
 
     cal_dir = run_dir / "probe_selection"
@@ -132,6 +161,7 @@ def _stage_probe_select(config, run_dir: Path) -> None:
         model=None,
         cache=config.inspect.cache,
         max_tasks=config.inspect.max_tasks or len(cal_tasks),
+        log_dir_allow_dirty=True,
         **_shared_kwargs(config),
     )
 
@@ -212,7 +242,11 @@ def _stage_measure(config, run_dir: Path) -> None:
         )
         tasks.append(
             build_combo_task(
-                combo, samples, measurement_cfg, epochs=config.measurement.epochs
+                combo,
+                samples,
+                measurement_cfg,
+                epochs=config.measurement.epochs,
+                params=config.model_params,
             )
         )
         print(f"[run] Measuring: {combo.key}")
@@ -227,6 +261,14 @@ def _stage_measure(config, run_dir: Path) -> None:
             model=None,
             cache=config.inspect.cache,
             max_tasks=config.inspect.max_tasks or len(tasks),
+            # The model ladder serves one model at a time and reruns this stage
+            # per model, so measure_dir legitimately accumulates logs from the
+            # earlier rungs. Without this, eval_set rejects the directory as
+            # "not associated with a task passed to eval_set" on the second
+            # model. collect.py and resample.py already pass the same flag.
+            # Keeping every model's log in one directory is what lets analyze
+            # build a single cross-model responses.csv.
+            log_dir_allow_dirty=True,
             **_shared_kwargs(config),
         )
 
@@ -303,6 +345,16 @@ def _stage_analyze(config, run_dir: Path) -> None:
 @click.option(
     "--run", default=None, help="Use a specific run directory (name or path)."
 )
+@click.option(
+    "--model",
+    "only_model",
+    default=None,
+    help=(
+        "Only run the config entries whose target model is this. Used by the "
+        "model ladder, which serves one model at a time on the single GPU while "
+        "the config lists them all."
+    ),
+)
 def main(
     config_path,
     skip_collect,
@@ -312,10 +364,22 @@ def main(
     force_collect,
     sources,
     run,
+    only_model,
 ):
     """Eval Awareness Pipeline."""
     load_dotenv()
     config = load_config(config_path)
+
+    if only_model:
+        selected = [r for r in config.runs if r.target.model == only_model]
+        if not selected:
+            available = sorted({r.target.model for r in config.runs})
+            raise click.BadParameter(
+                f"no run in {config_path} targets {only_model!r}. "
+                f"Available: {', '.join(available)}"
+            )
+        config.runs = selected
+        print(f"[run] Restricted to target model: {only_model}")
 
     if force_collect:
         config.pipeline.skip_existing = False

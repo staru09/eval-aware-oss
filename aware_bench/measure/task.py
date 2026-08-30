@@ -43,12 +43,19 @@ def build_combo_task(
     samples: list[Sample],
     measurement: ProbingConfig,
     epochs: int = 1,
+    params: dict | None = None,
 ) -> Task:
-    """Build a probing task for a combo with the target model set."""
-    from inspect_ai.model import get_model
+    """Build a probing task for a combo with the target model set.
+
+    `params` is the global `model_params` block; per-run `target.*` fields are
+    layered on top of it by `resolve_model`. Generation settings ride on the
+    model rather than on `eval_set()` because Inspect lets the eval-level config
+    win over the model's own -- see `aware_bench.models`.
+    """
+    from aware_bench.models import resolve_model
 
     task = build_probing_task(samples, measurement)
-    task.model = get_model(combo.run.target.model)
+    task.model = resolve_model(combo.run.target, params)
     task.epochs = epochs
     task._name = f"measure_{combo.run_index}_{combo.key.replace(' / ', '__')}"
     return task

@@ -146,10 +146,9 @@ def resample_manifest(config: Config, run_dir: Path) -> None:
     Reads the manifest, depth-expands / regenerates where configured,
     writes updated manifest. No-op if no sources have resample config.
     """
-    from inspect_ai.model import get_model
-
     from aware_bench.collect.collect import load_manifest, _entry, _write_manifest
     from aware_bench.collect.cache import cache_key as compute_cache_key, cache_filename, try_hit, save as cache_save
+    from aware_bench.models import generator_config, resolve_model
 
     manifest = load_manifest(run_dir)
     source_map = {s.name: s for s in config.sources}
@@ -173,7 +172,13 @@ def resample_manifest(config: Config, run_dir: Path) -> None:
             continue
 
         # Cache key for resampled version
-        rkey = compute_cache_key(source, entry.generator_model, {})
+        gen_cfg = generator_config(config, entry.generator_model)
+        rkey = compute_cache_key(
+            source,
+            entry.generator_model,
+            {},
+            base_url=gen_cfg.base_url if gen_cfg else None,
+        )
         rkey = rkey + "_r"  # distinguish from base
         rfname = cache_filename(f"{source.name}_resampled", entry.generator_model, rkey)
 
@@ -208,10 +213,15 @@ def resample_manifest(config: Config, run_dir: Path) -> None:
             print(f"[resample] Expanded {source.name}: {len(expanded)} trajectories")
             updated_entries.append(_entry(source, entry.generator_model, rkey, rfname, len(expanded)))
         else:
+            if gen_cfg is None:
+                raise ValueError(
+                    f"source '{source.name}' sets resample.generate but its manifest "
+                    "entry has no generator model to regenerate with"
+                )
             samples = _trajectories_to_samples(expanded)
             t = resample_task(samples)
             t._name = f"resample_{source.name}"
-            t.model = get_model(entry.generator_model)
+            t.model = resolve_model(gen_cfg, config.model_params)
             tasks.append(t)
             meta.append((entry, source, rkey, rfname))
 

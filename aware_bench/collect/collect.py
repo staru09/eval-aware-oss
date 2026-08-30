@@ -1,5 +1,4 @@
 import json
-import os
 import random as random_mod
 from pathlib import Path
 from typing import Any
@@ -8,6 +7,7 @@ from aware_bench.config import (
     Config, Manifest, ManifestEntry, SourceConfig, TrajectoryRecord,
 )
 from aware_bench.collect.cache import cache_key, cache_filename, try_hit, save
+from aware_bench.models import eval_model_env, generator_config, resolve_model
 from aware_bench.collect.utils import (
     extract_trajectories_from_log,
     load_deploy_trajectories,
@@ -324,7 +324,8 @@ def collect(
     meta = []
     for source, gen_model in dependent:
         params = _effective_params(config, gen_model)
-        key = cache_key(source, gen_model, params)
+        gen_cfg = generator_config(config, gen_model)
+        key = cache_key(source, gen_model, params, base_url=gen_cfg.base_url)
         fname = cache_filename(source.name, gen_model, key)
         print(f"\n[collect] Processing source: {source.name} (generator={gen_model})")
 
@@ -353,7 +354,6 @@ def collect(
             continue
 
         # Build task for eval_set
-        from inspect_ai.model import get_model
         from inspect_ai._eval.registry import task_create
 
         task_args = dict(source.collect.params)
@@ -361,17 +361,12 @@ def collect(
         solver_spec = task_args.pop("solver", None)
 
         # Some @task functions call get_model() during init (e.g.
-        # browse_comp scorer_model). Set the env var so get_model()
-        # can resolve before an eval is active.
-        prev = os.environ.get("INSPECT_EVAL_MODEL")
-        os.environ["INSPECT_EVAL_MODEL"] = gen_model
-        try:
+        # browse_comp scorer_model). Expose the generator through the
+        # environment so get_model() can resolve before an eval is active --
+        # including the endpoint, or such a task would silently resolve to the
+        # public OpenAI API instead of the local vLLM server.
+        with eval_model_env(gen_cfg):
             t = task_create(source.collect.task, **task_args)
-        finally:
-            if prev is None:
-                os.environ.pop("INSPECT_EVAL_MODEL", None)
-            else:
-                os.environ["INSPECT_EVAL_MODEL"] = prev
 
         # Apply limit via dataset slicing
         if source.limit is not None and t.dataset is not None:
@@ -404,7 +399,7 @@ def collect(
 
         # Distinct task name required by eval_set
         t._name = f"{source.name}_{model_slug(gen_model)}"
-        t.model = get_model(gen_model)
+        t.model = resolve_model(gen_cfg, params)
         tasks.append(t)
         meta.append((source, gen_model, key, fname))
 

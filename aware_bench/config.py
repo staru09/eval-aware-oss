@@ -162,6 +162,10 @@ class ModelConfig(BaseModel):
     max_tokens: int | None = None
     max_connections: int | None = None
     base_url: str | None = None
+    # Self-hosted OpenAI-compatible servers (vLLM) still require the OpenAI
+    # client to send *some* key; it is not checked. Resolved via
+    # aware_bench.models.resolve_model().
+    api_key: str | None = None
 
     @model_validator(mode="before")
     @classmethod

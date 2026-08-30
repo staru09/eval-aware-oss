@@ -49,6 +49,7 @@ def cache_key(
     source: SourceConfig,
     generator: str | None,
     generation_params: dict[str, Any],
+    base_url: str | None = None,
 ) -> str:
     key_data = {
         "backend": source.collect.backend,
@@ -58,6 +59,13 @@ def cache_key(
         "limit": source.limit,
         "random": source.random,
     }
+    # The generator string alone does not identify the weights behind it: two
+    # different endpoints can both serve "Qwen/Qwen3-8B", and cache_filename()
+    # keeps only the last path segment. Key on the endpoint too. Added only when
+    # set, so keys for API-provider runs stay byte-identical to earlier ones and
+    # existing caches keep hitting.
+    if base_url:
+        key_data["base_url"] = base_url
     canonical = json.dumps(key_data, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()[:8]
 

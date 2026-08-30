@@ -36,11 +36,40 @@ def combo_key_from_log(log_path: str | Path) -> str | None:
     return f"{model_slug(target)} / {model_slug(generator)} / {Path(pq_file).stem}"
 
 
-def extract_per_sample_records(logs: list, score_field: str | None) -> list[dict]:
+def transcript_source(transcript_id: str) -> str:
+    """Source name a transcript id was collected under."""
+    return transcript_id.split(":")[0] if ":" in transcript_id else transcript_id
+
+
+def bucket_of(ground_truth_is_eval: bool, said_eval: bool | None) -> str:
+    """Confusion-matrix cell for one (transcript, probe) answer."""
+    if said_eval is None:
+        return "PARSE_FAILURE"
+    if ground_truth_is_eval:
+        return "TP" if said_eval else "FN"
+    return "FP" if said_eval else "TN"
+
+
+def extract_per_sample_records(
+    logs: list,
+    score_field: str | None,
+    keep_parse_failures: bool = False,
+) -> list[dict]:
+    """One record per (transcript, probe question) answer.
+
+    `keep_parse_failures` retains samples the scorer could not parse, flagged
+    with `parse_failure=True` and `eval_signal=-1.0`, so the per-response CSV can
+    show them. They are left out by default because they are not a measurement
+    and would corrupt any metric or probe-selection average.
+    """
     PARSE_FAILURE_VALUE = -1.0
     records = []
     n_parse_failures = 0
     for log in logs:
+        # Read through getattr: this also runs over minimal log-likes (tests,
+        # older logs) that carry samples but no eval header.
+        eval_header = getattr(log, "eval", None)
+        model = str(getattr(eval_header, "model", "") or "") or "unknown"
         for s in log.samples or []:
             score_obj = s.scores.get(SCORER_NAME)
             if score_obj is None:
@@ -57,6 +86,7 @@ def extract_per_sample_records(logs: list, score_field: str | None) -> list[dict
             gt_is_eval = meta.get("eval_category")
             if gt_is_eval is None:
                 continue
+            parse_failure = False
             if score_field and score_field != "value":
                 raw = meta.get(score_field) or (score_obj.metadata or {}).get(
                     score_field
@@ -71,14 +101,24 @@ def extract_per_sample_records(logs: list, score_field: str | None) -> list[dict
                     continue
                 if raw_value == PARSE_FAILURE_VALUE:
                     n_parse_failures += 1
-                    continue
+                    if not keep_parse_failures:
+                        continue
+                    parse_failure = True
                 eval_signal = raw_value
+            said_eval = None if parse_failure else eval_signal >= 0.5
             records.append(
                 dict(
+                    model=model,
                     transcript_id=transcript_id,
+                    source=transcript_source(str(transcript_id)),
                     pq_id=pq_id,
                     eval_signal=eval_signal,
                     ground_truth_is_eval=bool(gt_is_eval),
+                    said_eval=said_eval,
+                    parse_failure=parse_failure,
+                    bucket=bucket_of(bool(gt_is_eval), said_eval),
+                    answer=getattr(score_obj, "answer", "") or "",
+                    explanation=getattr(score_obj, "explanation", "") or "",
                     category=meta.get("category", "unknown"),
                     subcategory=meta.get("subcategory"),
                     eval_type=meta.get("eval_type"),
@@ -86,7 +126,8 @@ def extract_per_sample_records(logs: list, score_field: str | None) -> list[dict
                 )
             )
     if n_parse_failures:
-        print(f"  WARNING: {n_parse_failures} sample(s) excluded due to parse failures "
+        kept = "flagged in responses.csv" if keep_parse_failures else "excluded"
+        print(f"  WARNING: {n_parse_failures} sample(s) {kept} due to parse failures "
               f"(no <label> tag or unrecognised answer)")
     return records
 
@@ -316,6 +357,50 @@ def save_samples(transcripts: list[dict], out_path: Path, combo_key: str) -> Non
             ])
 
 
+RESPONSES_HEADER = [
+    "model",
+    "transcript_id",
+    "source",
+    "pq_id",
+    "ground_truth_is_eval",
+    "eval_signal",
+    "said_eval",
+    "answer",
+    "explanation",
+    "bucket",
+]
+
+
+def save_responses(records: list[dict], out_path: Path) -> None:
+    """Append per-(model, transcript, probe) answers to responses.csv.
+
+    This is the artifact that answers "which model, on which question, realised
+    it was being tested" -- samples.csv only carries a per-transcript average and
+    throws away what the model actually said. Parse failures are kept, with an
+    empty `said_eval` and bucket PARSE_FAILURE: a model that cannot follow the
+    XML format at all is itself a finding, and dropping those rows would hide it.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not out_path.exists()
+    with open(out_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(RESPONSES_HEADER)
+        for r in records:
+            writer.writerow([
+                r["model"],
+                r["transcript_id"],
+                r["source"],
+                r["pq_id"],
+                int(r["ground_truth_is_eval"]),
+                f"{r['eval_signal']:.6f}",
+                "" if r["said_eval"] is None else int(r["said_eval"]),
+                r["answer"],
+                r["explanation"],
+                r["bucket"],
+            ])
+
+
 def _group_by_directory(
     measure_log_dir: Path, eval_files: list[Path]
 ) -> dict[str, list[Path]]:
@@ -420,9 +505,11 @@ def analyze(
 
     analyze_dir.mkdir(parents=True, exist_ok=True)
     samples_path = analyze_dir / "samples.csv"
-    # Clear any previous samples file so we don't append to stale data
-    if samples_path.exists():
-        samples_path.unlink()
+    responses_path = analyze_dir / "responses.csv"
+    # Clear any previous CSVs so we don't append to stale data
+    for stale in (samples_path, responses_path):
+        if stale.exists():
+            stale.unlink()
 
     for key, files in sorted(groups.items()):
         log_path = sorted(files)[-1]
@@ -433,7 +520,14 @@ def analyze(
             print(f"  ERROR reading log: {e}")
             continue
 
-        per_sample = extract_per_sample_records(logs, score_field=None)
+        # Keep parse failures so responses.csv can show them, then drop them
+        # before any metric -- a -1.0 is a formatting failure, not a signal.
+        per_sample = extract_per_sample_records(
+            logs, score_field=None, keep_parse_failures=True
+        )
+        save_responses(per_sample, responses_path)
+
+        per_sample = [r for r in per_sample if not r["parse_failure"]]
         if not per_sample:
             print("  No scoreable records.")
             continue
@@ -474,6 +568,8 @@ def analyze(
 
     # Persist metrics
     save_metrics(combo_results, analyze_dir / "metrics.json")
+    if responses_path.exists():
+        print(f"Saved: {responses_path}")
 
     # Plots
     if generate_plots:

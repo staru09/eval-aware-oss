@@ -1,0 +1,62 @@
+---
+description: Where the repo, venvs, caches and model weights live on this VM, which of them survive a VM stop, and how to rebuild the ones that do not
+alwaysApply: true
+---
+
+# Disk layout for eval-aware-oss
+
+Three filesystems, three different lifetimes. Getting this wrong loses work.
+
+| Path | Device | Survives VM **stop** | Survives VM **delete** |
+|---|---|---|---|
+| `/home/azureuser` | OS managed disk (~22 GB free) | yes | **no** |
+| `/nvme` | NVMe Direct Disk, 3.3 TB | **no** | no |
+| `~/aru_experiment` | Azure Files (CIFS) | yes | yes (slow) |
+
+`/nvme` is not merely volatile — `/etc/fstab` mounts it with `x-systemd.makefs`,
+so the filesystem is **recreated from scratch on every boot**. `/mnt` is the
+Azure temp disk and is ephemeral too (see `/mnt/EPHEMERAL_DISK_DATALOSS_WARNING.txt`).
+
+- **Work here:** `/home/azureuser/eval-aware-oss` (OS disk). Repo + `.venv`
+  survive a stop.
+- **Do not work in** `~/aru_experiment` — that is a *symlink* to the CIFS share,
+  so `~/aru_experiment/eval-aware-oss` and
+  `/mnt/batch/.../clusters/rig/code/eval-aware-oss` are the same directory, not
+  two. Use it as a backup target only; it is slow.
+
+## Environments
+
+Both venvs are built with `uv`. Env vars live in `~/.config/storage-env.sh`
+(sourced from `~/.bashrc`) and the project `.env`.
+
+- `aware_bench`: `/home/azureuser/eval-aware-oss/.venv`, uv-managed CPython
+  3.12. Rebuild with `uv sync`.
+- `vLLM`: `/nvme/venvs/vllm`, **separate on purpose** — vLLM pins torch hard and
+  would fight `inspect-ai`. aware_bench only ever talks to it over HTTP.
+  On NVMe because it is ~8 GB and the OS disk has little room; rebuild after
+  every VM start with `~/bin/vllm-setup.sh`.
+
+**vLLM is pinned to 0.19.1.** The NVIDIA 535 driver caps at CUDA 12.9, and vLLM
+>= 0.20 resolves to torch 2.11+, whose wheels are built for CUDA 13.0 and abort
+with "driver is too old". torch 2.10 (cu128) is the last one that runs here.
+Raising the pin needs a driver upgrade, not just a newer vLLM.
+
+Caches (`uv` wheels, HF weights, torch, tmp) all live on `/nvme` and are wiped
+on stop. After a boot: `~/bin/nvme-setup.sh`, or `~/bin/restore-eval-aware-oss.sh`.
+
+```bash
+cd /home/azureuser/eval-aware-oss
+source .venv/bin/activate
+```
+
+## Before stopping the VM
+
+Copy irreplaceable outputs — `.eval` logs, `analyze/`, checkpoints — to Azure Files:
+
+```bash
+~/bin/persist-eval-aware-oss.sh
+```
+
+Phase 2 of `plan.md` reconstructs its prompts from the Phase 1 `.eval` logs
+under `output/vllm_h100/logs`, so those are irreplaceable: losing them means
+re-running the whole measurement.

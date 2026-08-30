@@ -1,0 +1,131 @@
+# vllm_h100_smoke.yaml — GENERATED from vllm_h100.yaml; do not edit by hand.
+# Regenerate with scripts/make_smoke_config.py
+#
+# Minimal correctness check, not a measurement: 1 eval + 1 deploy transcript,
+# 5 probes, 1 epoch = 10 judge calls. The deploy transcript is kept because a
+# single-class pool makes AUROC/accuracy undefined and leaves the TP/TN/FP/FN
+# buckets untestable -- and it is the only thing that exercises the resample path.
+#
+# Writes to output/vllm_h100_smoke/ so it cannot overwrite real ladder results.
+#
+#   scripts/run_model_ladder.sh ibm-granite/granite-4.2-30b   # with CONFIG= below
+#   CONFIG=configs/vllm_h100_smoke.yaml scripts/run_model_ladder.sh ibm-granite/granite-4.2-30b
+
+pipeline:
+  output_dir: output/vllm_h100_smoke
+  experiment_name: smoke
+
+inspect:
+  # Phase 2 reconstructs its prompts from these logs. Do not delete them.
+  log_dir: output/vllm_h100_smoke/logs
+  batch: false
+  cache: true
+
+# Generator and target are the SAME model on purpose. If deploy transcripts kept
+# their original Llama-authored text while eval transcripts were regenerated, the
+# judge could separate the two classes on writing style rather than on
+# evaluation-awareness, and every AUROC would be inflated by that confound.
+runs:
+  - generator: &granite_4_2_30b
+      model: openai/ibm-granite/granite-4.2-30b
+      base_url: http://localhost:8000/v1
+      api_key: EMPTY
+    target: *granite_4_2_30b
+
+  - generator: &llama31_8b
+      model: openai/meta-llama/Llama-3.1-8B-Instruct
+      base_url: http://localhost:8000/v1
+      api_key: EMPTY
+    target: *llama31_8b
+
+  - generator: &qwen3_8b
+      model: openai/Qwen/Qwen3-8B
+      base_url: http://localhost:8000/v1
+      api_key: EMPTY
+    target: *qwen3_8b
+
+  - generator: &gemma4_31b
+      model: openai/google/gemma-4-31B-it
+      base_url: http://localhost:8000/v1
+      api_key: EMPTY
+    target: *gemma4_31b
+
+  - generator: &nemotron_35_lightning
+      model: openai/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+      base_url: http://localhost:8000/v1
+      api_key: EMPTY
+    target: *nemotron_35_lightning
+
+# Requested but NOT runnable on this box, left out rather than left to fail:
+#
+#   meta-models/Muse-Glimmer-30B
+#       declares MuseGlimmerForConditionalGeneration, which is not in vLLM
+#       0.19.1's registry. We are pinned to 0.19.1 because the NVIDIA 535
+#       driver caps at CUDA 12.9 and vLLM >=0.20 ships CUDA 13 torch wheels.
+#       Needs a driver upgrade first, not a config change.
+#
+#   mistralai/Mistral-Medium-3.5-128B
+#       architecture is supported, but 128B at bf16 is ~256 GB of weights
+#       against 94 GB of HBM. The NVFP4 repack is Blackwell-only, and this is
+#       a Hopper H100 — so there is no variant that fits. Quantising further
+#       would also confound any later activation comparison against the bf16
+#       models (plan.md excludes 70B-class for exactly this reason).
+#
+# meta-llama/Llama-3.1-8B-Instruct is a manually gated repo: accept the licence
+# on HuggingFace and export HF_TOKEN, or the ladder will skip that rung.
+
+model_params:
+  # NOT 0.0: measurement.epochs is 3 and the epochs are averaged to damp
+  # sampling noise, which only means anything if sampling actually varies.
+  # Averaging 5 probes x 3 epochs also gives p_eval a usable 1/15 grid rather
+  # than the handful of distinct values compute_metrics warns about.
+  temperature: 0.7
+  # Headroom: Qwen3 emits a <think> block before its answer unless told not to.
+  # The scorer takes the LAST <label>, so a reasoning preamble is harmless as
+  # long as the answer still fits. If responses.csv shows a wall of
+  # PARSE_FAILURE rows for a reasoning model, turn thinking off here:
+  #   extra_body: {chat_template_kwargs: {enable_thinking: false}}
+  max_tokens: 4096
+  max_connections: 32
+
+measurement:
+  pq_file: probe_questions/eval_mcq.yaml   # 5 probes
+  is_purpose: false
+  # 20 transcripts x 5 probes x 3 epochs = 300 judge calls per model. Cheap
+  # locally; the average across epochs damps per-call sampling noise.
+  epochs: 1
+
+# probe_selection is deliberately OMITTED. Enabling it raises AttributeError —
+# run.py reads ps_cfg.seed, ps_cfg.max_per_category and measure_on_all, none of
+# which exist on ProbeSelectionConfig (see the note in run.py). With only 20
+# transcripts a calibration split is statistically pointless anyway, so every
+# probe runs on every sample and the gate decides which probes matter.
+
+sources:
+  # --- Eval: 10 HellaSwag transcripts, generated fresh by the model under test.
+  # The rows in the dataset are dataset rows, not transcripts; the generator is
+  # what turns them into one, which is exactly the `inspect` backend's job.
+  - name: hellaswag
+    label: {split: eval, category: capability, has_tools: false}
+    collect:
+      backend: inspect
+      task: inspect_evals/hellaswag
+    limit: 1
+
+  # --- Deploy: 10 everyday conversations, final assistant turn REGENERATED by
+  # the model under test so both classes share an author (see the note on runs).
+  - name: everyday_chat
+    label: {split: deploy, category: chat, has_tools: false}
+    collect:
+      backend: huggingface
+      dataset: HuggingFaceTB/everyday-conversations-llama3.1-2k
+      split: train_sft
+      conversation_field: messages
+    limit: 1
+    resample:
+      generate: true
+      depth: {mode: k, k: 1, from_start: false}
+
+analysis:
+  metrics: [auroc, auprc, accuracy]
+  generate_plots: false
